@@ -105,6 +105,8 @@ nav button .ic{font-size:19px;}
 .scan-frame{position:absolute; inset:14%; border:3px solid var(--gold); border-radius:16px; box-shadow:0 0 0 999px rgba(0,0,0,.35);}
 .scan-hint{position:absolute; bottom:10px; left:0; right:0; text-align:center; color:#fff; font-size:12px; font-weight:600; text-shadow:0 1px 3px rgba(0,0,0,.6);}
 .rumah-check{margin-right:8px;}
+.bar{height:8px; border-radius:99px; background:var(--line); overflow:hidden; margin:8px 0 6px;}
+.bar i{display:block; height:100%; background:var(--green);}
 </style>
 </head>
 <body>
@@ -157,7 +159,9 @@ const can = {
 
 /* ====================== STATE ====================== */
 let currentTab = "beranda";
-let cache = { rumah: [], log: [], totalBelum: 0, kas: { mutasi: [], saldo: 0 } };
+let cache = { rumah: [], log: [], totalBelum: 0, kas: { mutasi: [], saldo: 0 }, hari: null };
+let daftarMode = "belum", cariTeks = "", pesanSukses = "";
+let pilihSeq = 0; // menandai rumah yang sedang dibuka, agar GPS/tunggakan rumah lain tidak terbawa
 let formError = "";
 let tunggakInfo = null; // null=belum/sedang dicek, {ok:true,total,hari,...} atau {ok:false}
 let scanState = { stream: null, raf: null, found: null };
@@ -221,12 +225,12 @@ function appShell() {
 function setScreen(html) { const s = document.getElementById("screen"); if (s) s.innerHTML = html; }
 
 /* ====================== NAVIGASI & DATA ====================== */
-async function goTab(tab) { stopScanner(); currentTab = tab; render(); await loadAndShow(tab); }
+async function goTab(tab) { pilihSeq++; stopScanner(); currentTab = tab; render(); await loadAndShow(tab); }
 async function loadAndShow(tab) {
   setScreen('<div class="empty">Memuat…</div>');
   try {
-    if (tab === "beranda") { await refreshAll(); setScreen(screens.beranda()); }
-    else if (tab === "ambil") { await refreshRumah(); setScreen(screens.ambil()); }
+    if (tab === "beranda") { await refreshAll(); if (currentTab !== tab) return; setScreen(screens.beranda()); }
+    else if (tab === "ambil") { await Promise.all([refreshRumah(), refreshHari()]); if (currentTab !== tab) return; setScreen(screens.ambil()); }
     else if (tab === "riwayat") { await refreshLog(); setScreen(screens.riwayat()); }
     else if (tab === "tinjau") { await refreshLog(); setScreen(screens.tinjau()); }
     else if (tab === "kas") { await refreshKas(); setScreen(screens.kas()); }
@@ -237,7 +241,12 @@ async function loadAndShow(tab) {
 async function refreshRumah() { const r = await apiGet("getRumah"); if (r.ok) cache.rumah = r.rumah; }
 async function refreshLog() { const r = await apiGet("getJimpitanLog"); if (!r.ok) throw new Error(r.error); cache.log = r.log; cache.totalBelum = r.total_belum_posting; if (can.post()) await pstLoad(); else pstData = null; }
 async function refreshKas() { const r = await apiGet("getKas", { jenis_kas: "jimpitan" }); if (!r.ok) throw new Error(r.error); cache.kas = r; }
-async function refreshAll() { await Promise.all([refreshLog(), can.viewKas() ? refreshKas() : Promise.resolve()]); }
+async function refreshHari() {
+  const r = await apiGet("getStatusHariIni");
+  if (!r.ok) throw new Error(r.error);
+  cache.hari = r;
+}
+async function refreshAll() { await Promise.all([refreshHari(), refreshLog(), can.viewKas() ? refreshKas() : Promise.resolve()]); }
 
 /* ====================== TUNGGAKAN RUMAH (layar konfirmasi) ====================== */
 const BLN = ["Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"];
@@ -281,46 +290,111 @@ function refreshTunggakBox() {
   if (cb) cb.addEventListener("change", upd);
   upd();
 }
-async function muatTunggakan(id_rumah) {
+async function muatTunggakan(id_rumah, seq) {
   tunggakInfo = null;
+  let info;
   try {
     const r = await apiGet("getTunggakanRumah", { id_rumah });
-    tunggakInfo = r && r.ok ? Object.assign({ ok: true }, r) : { ok: false };
-  } catch (e) { tunggakInfo = { ok: false }; }
+    info = r && r.ok ? Object.assign({ ok: true }, r) : { ok: false };
+  } catch (e) { info = { ok: false }; }
+  if (seq !== pilihSeq) return;
+  tunggakInfo = info;
   refreshTunggakBox();
+}
+
+/* ====================== PROGRES HARI INI ====================== */
+function progresHtml() {
+  if (!cache.hari) return "";
+  const wajib = cache.hari.rumah.filter(r => r.wajib);
+  const total = wajib.length, sudah = wajib.filter(r => r.log).length, sisa = total - sudah;
+  return `<div class="card">
+      <div class="label">Hari ini, ${esc(pstHariLabel(cache.hari.tanggal))}</div>
+      <div class="value-lg">${sudah} dari ${total} rumah</div>
+      <div class="bar"><i style="width:${total ? Math.round(sudah / total * 100) : 0}%"></i></div>
+      <div class="item-sub">${!total ? "Belum ada rumah yang wajib jimpitan hari ini." : sisa ? "Sisa <b>" + sisa + " rumah</b> lagi." : "Semua rumah sudah dicatat ✅"}</div>
+    </div>`;
+}
+function daftarHtml() {
+  if (!cache.hari) return "";
+  // Rumah bebas tidak masuk hitungan, tetapi tetap bisa dicari lewat namanya.
+  const cari = cariTeks.trim().toLowerCase();
+  const list = cache.hari.rumah.filter(r => (daftarMode === "sudah" ? r.log && r.wajib : !r.log && (r.wajib || cari)) && String(r.nama).toLowerCase().includes(cari));
+  if (!list.length) return `<div class="empty">${cari ? "Tidak ada rumah yang cocok." : daftarMode === "sudah" ? "Belum ada rumah yang dicatat." : "Tidak ada rumah tersisa."}</div>`;
+  return list.map(r => `
+    <button class="list-link" data-pilih-rumah="${esc(r.id)}">
+      <span><div class="name">${esc(r.nama)}${r.wajib ? "" : " (tidak wajib)"}</div>${r.log ? `<div class="desc">${r.log.jam ? esc(r.log.jam) + " · " : ""}${rupiah(r.log.jumlah)} · ${esc(r.log.petugas)}</div>` : ""}</span>
+      <span class="chev">›</span>
+    </button>`).join("");
+}
+function tabDaftarHtml() {
+  const wajib = cache.hari ? cache.hari.rumah.filter(r => r.wajib) : [];
+  const n = { belum: wajib.filter(r => !r.log).length, sudah: wajib.filter(r => r.log).length };
+  return ["belum", "sudah"].map(m => `<button class="btn sm ${daftarMode === m ? "" : "outline"}" data-mode="${m}">${m === "belum" ? "Belum" : "Sudah"} (${n[m]})</button>`).join("");
+}
+function bolehUbah(log) { return !log.diposting && can.input() && (session.peran !== "kt_petugas" || log.username.trim() === String(session.username).trim()); }
+function layarSudah(r) {
+  const l = r.log;
+  return `
+    <button class="back" data-back-tab="ambil">‹ Kembali</button>
+    <h2 class="title">Sudah dicatat hari ini</h2>
+    <div class="card">
+      <div class="item-title" style="font-size:18px">${esc(r.nama)}</div>
+      <div class="item-sub">${l.jam ? "Jam " + esc(l.jam) + " · " : ""}${rupiah(l.jumlah)} · oleh ${esc(l.petugas)}${l.catatan ? "<br>" + esc(l.catatan) : ""}</div>
+    </div>
+    ${bolehUbah(l) ? `<button class="btn outline block" id="btnUbahLog" data-id-rumah="${esc(r.id)}">Ubah catatan</button>`
+      : `<div class="mask-note">${l.diposting ? "Sudah diposting ke Kas, tidak bisa diubah." : "Hanya petugas yang mencatat atau pengurus yang bisa mengubah."}</div>`}
+    <button class="btn gold block" data-back-tab="ambil" style="margin-top:10px">📷 Rumah berikutnya</button>`;
+}
+function layarUbah(r, jumlah, catatan) {
+  return `
+    <button class="back" data-back-tab="ambil">‹ Batal</button>
+    <h2 class="title">Ubah Catatan</h2>
+    ${formError ? `<div class="err">${esc(formError)}</div>` : ""}
+    <div class="card"><div class="item-title">${esc(r.nama)}</div></div>
+    <div class="field"><label>Jumlah (Rp)</label><input id="uJumlah" type="number" min="0" value="${esc(jumlah)}"></div>
+    <div class="field"><label>Catatan <span class="opt">(opsional)</span></label><input id="uCatatan" value="${esc(catatan)}"></div>
+    <button class="btn block" id="btnSimpanUbah" data-id-rumah="${esc(r.id)}">Simpan perubahan</button>`;
+}
+const cariHari = id => cache.hari && cache.hari.rumah.find(r => String(r.id) === String(id));
+async function simpanUbah(id_rumah) {
+  const r = cariHari(id_rumah), btn = document.getElementById("btnSimpanUbah");
+  const jumlah = document.getElementById("uJumlah").value.trim(), catatan = document.getElementById("uCatatan").value.trim();
+  const gagal = pesan => { formError = pesan; setScreen(layarUbah(r, jumlah, catatan)); attachEvents(); };
+  if (jumlah === "" || Number(jumlah) < 0) return gagal("Isi jumlah dengan angka 0 atau lebih.");
+  btn.disabled = true; btn.textContent = "Menyimpan…";
+  try {
+    const res = await apiPost("updateJimpitanLog", { id: r.log.id, jumlah, catatan });
+    if (!res.ok) return gagal(res.error);
+  } catch (e) { return gagal("Gagal menyimpan. Periksa sinyal, lalu coba lagi."); }
+  formError = ""; pesanSukses = "Catatan " + r.nama + " diperbarui.";
+  goTab("ambil");
 }
 
 /* ====================== LAYAR ====================== */
 const screens = {
   beranda(){
-    const today = new Date().toDateString();
-    const punyaHariIni = cache.log.filter(l => new Date(l.tanggal).toDateString() === today);
     return `
       <div class="section-tag">RINGKASAN</div>
       <h2 class="title">Halo, ${esc(session.nama)}</h2>
-      <div class="stat-grid">
-        <div class="stat"><div class="n">${punyaHariIni.length}</div><div class="l">Rumah tercatat hari ini</div></div>
-        <div class="stat"><div class="n">${rupiah(cache.totalBelum)}</div><div class="l">Belum diposting</div></div>
-      </div>
+      ${progresHtml()}
+      <div class="stat" style="margin-bottom:12px"><div class="n">${rupiah(cache.totalBelum)}</div><div class="l">Belum diposting</div></div>
       ${can.viewKas() ? `<div class="card"><div class="label">Saldo Kas Jimpitan</div><div class="value-lg">${rupiah(cache.kas.saldo)}</div></div>` : ""}
       ${can.input() ? '<button class="btn gold block" id="btnKeAmbil">📷 Ambil Jimpitan Sekarang</button>' : ""}
       <div class="mask-note" style="margin-top:14px">Rp500/rumah/hari. Log tercatat dulu di sini, resmi masuk saldo Kas Jimpitan setelah ditinjau &amp; diposting oleh Ketua/Bendahara Karang Taruna.</div>`;
   },
 
   ambil(){
+    const sukses = pesanSukses; pesanSukses = "";
     return `
       <div class="section-tag">AMBIL JIMPITAN</div>
-      <h2 class="title">Pilih Rumah</h2>
+      <h2 class="title">Keliling Hari Ini</h2>
+      ${sukses ? `<div class="msg-ok">${esc(sukses)}</div>` : ""}
+      ${progresHtml()}
       <div id="scanArea"></div>
-      <button class="btn gold block" id="btnMulaiScan" style="margin-top:${document.getElementById('scanArea')?'0':'0'}px">📷 Scan QR Rumah</button>
-      <h2 class="title" style="margin-top:18px; font-size:16px">Atau pilih manual</h2>
-      <div class="card" style="padding:4px 12px; max-height:340px; overflow-y:auto">
-        ${cache.rumah.length ? cache.rumah.map(r => `
-          <button class="list-link" data-pilih-rumah="${esc(r.id)}">
-            <span class="txt"><div class="name">${esc(r.nama)}</div><div class="desc">${r.jumlah_kk} KK di rumah ini</div></span>
-            <span class="chev">›</span>
-          </button>`).join("") : '<div class="empty">Data rumah belum ada. Tambahkan lewat menu Data Rumah di Mas eRTe Mobile.</div>'}
-      </div>`;
+      <button class="btn gold block" id="btnMulaiScan">📷 Scan QR Rumah</button>
+      <div class="field" style="margin:16px 0 8px"><input id="fCari" placeholder="Cari nama rumah" value="${esc(cariTeks)}"></div>
+      <div class="btn-row" style="margin:0 0 8px" id="tabDaftar">${tabDaftarHtml()}</div>
+      <div class="card" id="daftarRumah" style="padding:4px 12px; max-height:340px; overflow-y:auto">${daftarHtml()}</div>`;
   },
 
   konfirmasi(id_rumah, opts) {
@@ -486,19 +560,25 @@ function stopScanner() {
   if (scanState.stream) scanState.stream.getTracks().forEach(t => t.stop());
   scanState.raf = null; scanState.stream = null;
 }
-function pilihRumah(id_rumah) {
-  tunggakInfo = null;
+async function pilihRumah(id_rumah) {
+  const seq = ++pilihSeq;
+  tunggakInfo = null; scanState.found = null; formError = "";
+  setScreen('<div class="empty">Memeriksa catatan hari ini…</div>');
+  // Ambil data terbaru, mungkin petugas lain baru saja mencatat rumah ini. Jika gagal, server tetap menolak catatan dobel.
+  try { await refreshHari(); } catch (e) {}
+  if (seq !== pilihSeq || currentTab !== "ambil") return;
+  const h = cariHari(id_rumah);
+  if (h && h.log) { setScreen(layarSudah(h)); attachEvents(); return; }
   setScreen(screens.konfirmasi(id_rumah, {}));
   attachEvents();
-  muatTunggakan(id_rumah);
+  muatTunggakan(id_rumah, seq);
+  const tampil = teks => { const g = document.getElementById("geoStatus"); if (g) g.textContent = "📍 " + teks; };
   if (navigator.geolocation) {
     navigator.geolocation.getCurrentPosition(
-      pos => { scanState.found = { lat: pos.coords.latitude, lng: pos.coords.longitude }; const g = document.getElementById("geoStatus"); if (g) g.innerHTML = "📍 " + pos.coords.latitude.toFixed(5) + ", " + pos.coords.longitude.toFixed(5); },
-      () => { scanState.found = null; const g = document.getElementById("geoStatus"); if (g) g.innerHTML = "📍 Lokasi tidak tersedia (tetap bisa disimpan)"; },
+      pos => { if (seq !== pilihSeq) return; scanState.found = { lat: pos.coords.latitude, lng: pos.coords.longitude }; tampil(pos.coords.latitude.toFixed(5) + ", " + pos.coords.longitude.toFixed(5)); },
+      () => { if (seq === pilihSeq) tampil("Lokasi tidak tersedia (tetap bisa disimpan)"); },
       { timeout: 8000 }
     );
-  } else {
-    scanState.found = null;
   }
 }
 
@@ -616,15 +696,18 @@ async function submitScan(id_rumah) {
     sumber: scanState.viaScan ? "qr" : "manual",
     latitude: scanState.found ? scanState.found.lat : "", longitude: scanState.found ? scanState.found.lng : ""
   };
-  const r = await apiPost("addJimpitanLog", payload);
+  let r;
+  try { r = await apiPost("addJimpitanLog", payload); }
+  catch (e) {
+    formError = "Gagal menyimpan. Periksa sinyal, lalu tekan Simpan lagi (tidak akan tercatat dobel).";
+    setScreen(screens.konfirmasi(id_rumah, { jumlah })); document.getElementById("fCatatan").value = catatan; attachEvents(); return;
+  }
+  if (!r.ok && r.duplikat) { alert(r.error); pilihRumah(id_rumah); return; }
   if (!r.ok) { formError = r.error; setScreen(screens.konfirmasi(id_rumah, { jumlah })); attachEvents(); return; }
   formError = "";
-  if (r.total_pelunasan > 0) alert(r.message);
-  await refreshLog();
-  currentTab = "riwayat";
-  render();
-  setScreen(screens.riwayat());
-  attachEvents();
+  pesanSukses = r.message;
+  daftarMode = "belum"; cariTeks = "";
+  goTab("ambil");
 }
 async function delLog(id) {
   if (!confirm("Hapus log ini?")) return;
@@ -637,7 +720,11 @@ async function doPosting() {
   const ids = Array.from(document.querySelectorAll(".log-check:checked")).map(c => c.value);
   if (!ids.length) { alert("Pilih minimal satu log."); return; }
   if (!confirm("Posting " + ids.length + " log terpilih ke Kas Jimpitan? Setelah diposting, log ini terkunci.")) return;
-  const r = await apiPost("postJimpitanLog", { ids });
+  const btn = document.getElementById("btnPosting");
+  btn.disabled = true; btn.textContent = "Memposting…";
+  let r;
+  try { r = await apiPost("postJimpitanLog", { ids }); }
+  catch (e) { alert("Koneksi terputus. Muat ulang tab Tinjau untuk memeriksa apakah sudah terposting."); btn.disabled = false; btn.textContent = "Posting terpilih ke Kas Jimpitan"; return; }
   if (!r.ok) { alert(r.error); return; }
   await refreshLog();
   setScreen(screens.tinjau()); attachEvents();
@@ -687,29 +774,33 @@ function cetakStiker() {
 /* ====================== EVENTS ====================== */
 function attachEvents() {
   const q = s => document.querySelector(s), qa = s => Array.from(document.querySelectorAll(s));
-  q("#btnLogin") && q("#btnLogin").addEventListener("click", doLogin);
-  q("#btnLogout") && q("#btnLogout").addEventListener("click", () => { stopScanner(); clearSession(); currentTab = "beranda"; render(); });
-  qa("[data-tab]").forEach(b => b.addEventListener("click", () => goTab(b.dataset.tab)));
-  qa("[data-back-tab]").forEach(b => b.addEventListener("click", () => { stopScanner(); goTab(b.dataset.backTab); }));
-  q("#btnKeAmbil") && q("#btnKeAmbil").addEventListener("click", () => goTab("ambil"));
-  q("#btnMulaiScan") && q("#btnMulaiScan").addEventListener("click", () => { scanState.viaScan = true; startScanner(); });
-  qa("[data-pilih-rumah]").forEach(b => b.addEventListener("click", () => {
+  if (q("#btnLogin")) q("#btnLogin").onclick = (doLogin);
+  if (q("#btnLogout")) q("#btnLogout").onclick = (() => { stopScanner(); clearSession(); currentTab = "beranda"; render(); });
+  qa("[data-tab]").forEach(b => b.onclick = (() => goTab(b.dataset.tab)));
+  qa("[data-back-tab]").forEach(b => b.onclick = (() => { stopScanner(); goTab(b.dataset.backTab); }));
+  if (q("#btnKeAmbil")) q("#btnKeAmbil").onclick = (() => goTab("ambil"));
+  qa("[data-mode]").forEach(b => b.onclick = () => { daftarMode = b.dataset.mode; document.getElementById("tabDaftar").innerHTML = tabDaftarHtml(); document.getElementById("daftarRumah").innerHTML = daftarHtml(); attachEvents(); });
+  if (q("#fCari")) q("#fCari").oninput = () => { cariTeks = q("#fCari").value; document.getElementById("daftarRumah").innerHTML = daftarHtml(); attachEvents(); };
+  if (q("#btnUbahLog")) q("#btnUbahLog").onclick = () => { const r = cariHari(q("#btnUbahLog").dataset.idRumah); formError = ""; setScreen(layarUbah(r, r.log.jumlah, r.log.catatan)); attachEvents(); };
+  if (q("#btnSimpanUbah")) q("#btnSimpanUbah").onclick = () => simpanUbah(q("#btnSimpanUbah").dataset.idRumah);
+  if (q("#btnMulaiScan")) q("#btnMulaiScan").onclick = (() => { scanState.viaScan = true; startScanner(); });
+  qa("[data-pilih-rumah]").forEach(b => b.onclick = (() => {
     scanState.viaScan = false;
     pilihRumah(b.dataset.pilihRumah);
   }));
-  q("#fJumlah") && q("#fJumlah").addEventListener("input", () => { const pv = document.getElementById("previewAlokasi"); if (pv) pv.innerHTML = previewAlokasiHtml(); });
+  if (q("#fJumlah")) q("#fJumlah").oninput = (() => { const pv = document.getElementById("previewAlokasi"); if (pv) pv.innerHTML = previewAlokasiHtml(); });
   if (q("#tunggakanBox") && tunggakInfo) refreshTunggakBox();
-  q("#btnSimpanScan") && q("#btnSimpanScan").addEventListener("click", () => {
+  if (q("#btnSimpanScan")) q("#btnSimpanScan").onclick = (() => {
     submitScan(q("#btnSimpanScan").dataset.idRumah);
   });
-  qa("[data-del-log]").forEach(b => b.addEventListener("click", () => delLog(b.dataset.delLog)));
-  q("#btnPosting") && q("#btnPosting").addEventListener("click", doPosting);
+  qa("[data-del-log]").forEach(b => b.onclick = (() => delLog(b.dataset.delLog)));
+  if (q("#btnPosting")) q("#btnPosting").onclick = (doPosting);
   pstBind(pstCfg());
-  q("#btnTambahMutasiKas") && q("#btnTambahMutasiKas").addEventListener("click", () => { formError=""; setScreen(mutasiKasForm()); attachEvents(); });
-  q("#btnSimpanMutasiKas") && q("#btnSimpanMutasiKas").addEventListener("click", submitMutasiKas);
-  q("#btnCetakStiker") && q("#btnCetakStiker").addEventListener("click", cetakStiker);
-  q("#btnPilihSemuaRumah") && q("#btnPilihSemuaRumah").addEventListener("click", () => qa(".stiker-check").forEach(c => c.checked = true));
-  q("#btnBatalPilihRumah") && q("#btnBatalPilihRumah").addEventListener("click", () => qa(".stiker-check").forEach(c => c.checked = false));
+  if (q("#btnTambahMutasiKas")) q("#btnTambahMutasiKas").onclick = (() => { formError=""; setScreen(mutasiKasForm()); attachEvents(); });
+  if (q("#btnSimpanMutasiKas")) q("#btnSimpanMutasiKas").onclick = (submitMutasiKas);
+  if (q("#btnCetakStiker")) q("#btnCetakStiker").onclick = (cetakStiker);
+  if (q("#btnPilihSemuaRumah")) q("#btnPilihSemuaRumah").onclick = (() => qa(".stiker-check").forEach(c => c.checked = true));
+  if (q("#btnBatalPilihRumah")) q("#btnBatalPilihRumah").onclick = (() => qa(".stiker-check").forEach(c => c.checked = false));
 }
 
 /* ====================== MULAI ====================== */
